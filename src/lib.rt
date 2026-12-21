@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-redis`: Sans-I/O RESP2 and RESP3 protocol encoder, streaming frame decoder,
+//! and typed command builders for Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const DEFAULT_MAX_BULK_LEN: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_COLLECTION_ITEMS: usize = 65_536;
+pub const DEFAULT_MAX_NESTING_DEPTH: usize = 32;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RespFrame {
+    SimpleString(String),
+    SimpleError(String),
+    Integer(i64),
+    BulkString(Vec<u8>),
+    Null,
+    Boolean(bool),
+    Double(f64),
+    BulkError(Vec<u8>),
+    VerbatimString { format: [u8; 3], data: Vec<u8> },
+    Array(Vec<RespFrame>),
+    Set(Vec<RespFrame>),
+    Push(Vec<RespFrame>),
+    Map(Vec<(RespFrame, RespFrame)>),
+}
+
+impl RespFrame {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            RespFrame::SimpleString(s) => Some(s.as_str()),
+            RespFrame::BulkString(b) => core::str::from_utf8(b).ok(),
+            RespFrame::VerbatimString { data, .. } => core::str::from_utf8(data).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            RespFrame::SimpleString(s) => Some(s.as_bytes()),
+            RespFrame::BulkString(b) => Some(b.as_slice()),
+            RespFrame::VerbatimString { data, .. } => Some(data.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            RespFrame::Integer(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, RespFrame::Null)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RespError {
+    UnknownPrefix(u8),
+    InvalidUtf8,
+    InvalidInteger,
+    InvalidBoolean,
+    InvalidDouble,
+    InvalidVerbatimHeader,
+    MissingCrLf,
+    BulkTooLarge,
+    CollectionTooLarge,
+    MaxDepthExceeded,
+    BufferOverflow,
+}
+
+pub fn encode_frame(frame: &RespFrame, out: &mut Vec<u8>) {
+    match frame {
+        RespFrame::SimpleString(s) => {
+            out.push(b'+');
+            out.extend_from_slice(s.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        RespFrame::SimpleError(s) => {
+            out.push(b'-');
+            out.extend_from_slice(s.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        RespFrame::Integer(n) => {
+            out.push(b':');
+            out.extend_from_slice(n.to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        RespFrame::BulkString(b) => {
+            out.push(b'$');
+            out.extend_from_slice(b.len().to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(b);
+            out.extend_from_slice(b"\r\n");
+        }
+        RespFrame::Null => {
+            out.extend_from_slice(b"_\r\n");
+        }
+        RespFrame::Boolean(v) => {
+            out.extend_from_slice(if *v { b"#t\r\n" } else { b"#f\r\n" });
+        }
+        RespFrame::Double(d) => {
+            out.push(b',');
+            if d.is_infinite() {
+                if d.is_sign_positive() {
+                    out.extend_from_slice(b"inf");
+                } else {
+                    out.extend_from_slice(b"-inf");
+                }
+            } else if d.is_nan() {
+                out.extend_from_slice(b"nan");
+            } else {
+                out.extend_from_slice(d.to_string().as_bytes());
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+        RespFrame::BulkError(b) => {
+            out.push(b'!');
+            out.extend_from_slice(b.len().to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(b);
+            out.extend_from_slice(b"\r\n");
+        }
+        RespFrame::VerbatimString { format, data } => {
+            let total = 4 + data.len();
+            out.push(b'=');
+            out.extend_from_slice(total.to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(format);
+            out.push(b':');
+            out.extend_from_slice(data);
+            out.extend_from_slice(b"\r\n");
+        }
+        RespFrame::Array(items) => {
+            out.push(b'*');
+            out.extend_from_slice(items.len().to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+            for item in items {
+                encode_frame(item, out);
+            }
+        }
+        RespFrame::Set(items) => {
+            out.push(b'~');
+            out.extend_from_slice(items.len().to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+            for item in items {
+                encode_frame(item, out);
+            }
+        }
+        RespFrame::Push(items) => {
+            out.push(b'>');
+            out.extend_from_slice(items.len().to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+            for item in items {
+                encode_frame(item, out);
+            }
+        }
+        RespFrame::Map(pairs) => {
+            out.push(b'%');
+            out.extend_from_slice(pairs.len().to_string().as_bytes());
+            out.extend_from_slice(b"\r\n");
+            for (k, v) in pairs {
+                encode_frame(k, out);
+                encode_frame(v, out);
+            }
+        }
+    }
+}
+
+pub fn encode_command(args: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(args.len() * 16 + 8);
+    out.push(b'*');
+    out.extend_from_slice(args.len().to_string().as_bytes());
+    out.extend_from_slice(b"\r\n");
+    for arg in args {
+        out.push(b'$');
+        out.extend_from_slice(arg.len().to_string().as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(arg);
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\r' && buf[i + 1] == b'\n' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_i64_ascii(bytes: &[u8]) -> Result<i64, RespError> {
+    let s = core::str::from_utf8(bytes).map_err(|_| RespError::InvalidInteger)?;
+    s.parse::<i64>().map_err(|_| RespError::InvalidInteger)
+}
+
+pub struct RespDecoder {
+    buf: Vec<u8>,
+    read_pos: usize,
+    max_bulk_len: usize,
+    max_collection_items: usize,
+    max_nesting_depth: usize,
+    max_buffer_bytes: usize,
+}
+
+impl RespDecoder {
+    pub fn new() -> RespDecoder {
+        RespDecoder {
+            buf: Vec::new(),
+            read_pos: 0,
+            max_bulk_len: DEFAULT_MAX_BULK_LEN,
+            max_collection_items: DEFAULT_MAX_COLLECTION_ITEMS,
+            max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH,
+            max_buffer_bytes: DEFAULT_MAX_BULK_LEN * 2,
+        }
+    }
+
+    pub fn with_limits(
+        max_bulk_len: usize,
+        max_collection_items: usize,
+        max_nesting_depth: usize,
+    ) -> RespDecoder {
+        RespDecoder {
+            buf: Vec::new(),
+            read_pos: 0,
+            max_bulk_len,
+            max_collection_items,
+            max_nesting_depth,
+            max_buffer_bytes: max_bulk_len.saturating_mul(2).max(4096),
+        }
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len() - self.read_pos
+    }
+
+    pub fn feed(&mut self, data: &[u8]) -> Result<(), RespError> {
+        if self.buffered_len().saturating_add(data.len()) > self.max_buffer_bytes {
+            return Err(RespError::BufferOverflow);
+        }
+        if self.read_pos > 0 && self.read_pos >= self.buf.len() / 2 {
+            self.buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<RespFrame>, RespError> {
+        let slice = &self.buf[self.read_pos..];
+        if slice.is_empty() {
+            return Ok(None);
+        }
+        match self.parse_at(slice, 0) {
+            Ok(Some((frame, consumed))) => {
+                self.read_pos += consumed;
+                if self.read_pos == self.buf.len() {
+                    self.buf.clear();
+                    self.read_pos = 0;
+                }
+                Ok(Some(frame))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn parse_at(
+        &self,
+        input: &[u8],
+        depth: usize,
+    ) -> Result<Option<(RespFrame, usize)>, RespError> {
+        if depth > self.max_nesting_depth {
+            return Err(RespError::MaxDepthExceeded);
+        }
+        if input.is_empty() {
+            return Ok(None);
+        }
+        let prefix = input[0];
+        let rest = &input[1..];
+        let Some(line_end) = find_crlf(rest) else {
+            // Protect against unbounded single line without CRLF
+            if rest.len() > 64 * 1024 {
+                return Err(RespError::MissingCrLf);
+            }
+            return Ok(None);
+        };
+        let line = &rest[..line_end];
+        let header_consumed = 1 + line_end + 2;
+
+        match prefix {
+            b'+' => {
+                let s = core::str::from_utf8(line).map_err(|_| RespError::InvalidUtf8)?;
+                Ok(Some((
+                    RespFrame::SimpleString(String::from(s)),
+                    header_consumed,
+                )))
+            }
+            b'-' => {
+                let s = core::str::from_utf8(line).map_err(|_| RespError::InvalidUtf8)?;
+                Ok(Some((
+                    RespFrame::SimpleError(String::from(s)),
+                    header_consumed,
+                )))
+            }
+            b':' => {
+                let v = parse_i64_ascii(line)?;
+                Ok(Some((RespFrame::Integer(v), header_consumed)))
+            }
+            b'_' => {
+                if !line.is_empty() {
+                    return Err(RespError::MissingCrLf);
+                }
+                Ok(Some((RespFrame::Null, header_consumed)))
+            }
+            b'#' => match line {
+                b"t" => Ok(Some((RespFrame::Boolean(true), header_consumed))),
+                b"f" => Ok(Some((RespFrame::Boolean(false), header_consumed))),
+                _ => Err(RespError::InvalidBoolean),
+            },
+            b',' => {
+                let s = core::str::from_utf8(line).map_err(|_| RespError::InvalidDouble)?;
+                let d = match s {
+                    "inf" | "+inf" => f64::INFINITY,
+                    "-inf" => f64::NEG_INFINITY,
+                    "nan" => f64::NAN,
+                    other => other.parse::<f64>().map_err(|_| RespError::InvalidDouble)?,
+                };
+                Ok(Some((RespFrame::Double(d), header_consumed)))
+            }
+            b'$' | b'!' | b'=' => {
+                let len_i64 = parse_i64_ascii(line)?;
+                if len_i64 == -1 && prefix == b'$' {
+                    return Ok(Some((RespFrame::Null, header_consumed)));
+                }
+                if len_i64 < 0 {
+                    return Err(RespError::InvalidInteger);
+                }
+                let bulk_len = len_i64 as usize;
+                if bulk_len > self.max_bulk_len {
+                    return Err(RespError::BulkTooLarge);
+                }
+                let total_needed = header_consumed + bulk_len + 2;
+                if input.len() < total_needed {
+                    return Ok(None);
+                }
+                if input[header_consumed + bulk_len] != b'\r'
+                    || input[header_consumed + bulk_len + 1] != b'\n'
+                {
+                    return Err(RespError::MissingCrLf);
+                }
+                let payload = &input[header_consumed..header_consumed + bulk_len];
+                let frame = match prefix {
+                    b'$' => RespFrame::BulkString(payload.to_vec()),
+                    b'!' => RespFrame::BulkError(payload.to_vec()),
+                    b'=' => {
+                        if payload.len() < 4 || payload[3] != b':' {
+                            return Err(RespError::InvalidVerbatimHeader);
+                        }
+                        let fmt = [payload[0], payload[1], payload[2]];
+                        RespFrame::VerbatimString {
+                            format: fmt,
+                            data: payload[4..].to_vec(),
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                Ok(Some((frame, total_needed)))
+            }
+            b'*' | b'~' | b'>' => {
+                let count_i64 = parse_i64_ascii(line)?;
+                if count_i64 == -1 && prefix == b'*' {
+                    return Ok(Some((RespFrame::Null, header_consumed)));
+                }
+                if count_i64 < 0 {
+                    return Err(RespError::InvalidInteger);
+                }
+                let count = count_i64 as usize;
+                if count > self.max_collection_items {
+                    return Err(RespError::CollectionTooLarge);
+                }
+                let mut items = Vec::with_capacity(count);
+                let mut offset = header_consumed;
+                let mut idx = 0;
+                while idx < count {
+                    match self.parse_at(&input[offset..], depth + 1)? {
+                        Some((elem, used)) => {
+                            items.push(elem);
+                            offset += used;
+                        }
+                        None => return Ok(None),
+                    }
+                    idx += 1;
+                }
+                let frame = match prefix {
+                    b'*' => RespFrame::Array(items),
+                    b'~' => RespFrame::Set(items),
+                    b'>' => RespFrame::Push(items),
+                    _ => unreachable!(),
+                };
+                Ok(Some((frame, offset)))
+            }
+            b'%' => {
+                let count_i64 = parse_i64_ascii(line)?;
+                if count_i64 < 0 {
+                    return Err(RespError::InvalidInteger);
+                }
+                let count = count_i64 as usize;
+                if count > self.max_collection_items {
+                    return Err(RespError::CollectionTooLarge);
+                }
+                let mut pairs = Vec::with_capacity(count);
+                let mut offset = header_consumed;
+                let mut idx = 0;
+                while idx < count {
+                    let Some((k, k_used)) = self.parse_at(&input[offset..], depth + 1)? else {
+                        return Ok(None);
+                    };
+                    offset += k_used;
+                    let Some((v, v_used)) = self.parse_at(&input[offset..], depth + 1)? else {
+                        return Ok(None);
+                    };
+                    offset += v_used;
+                    pairs.push((k, v));
+                    idx += 1;
+                }
+                Ok(Some((RespFrame::Map(pairs), offset)))
+            }
+            other => Err(RespError::UnknownPrefix(other)),
+        }
+    }
+}
+
+impl Default for RespDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub mod cmd {
+    use super::encode_command;
+    use std::vec::Vec;
+
+    pub fn hello_resp3(auth: Option<(&str, &str)>) -> Vec<u8> {
+        match auth {
+            Some((user, pass)) => encode_command(&[
+                b"HELLO",
+                b"3",
+                b"AUTH",
+                user.as_bytes(),
+                pass.as_bytes(),
+            ]),
+            None => encode_command(&[b"HELLO", b"3"]),
+        }
+    }
+
+    pub fn ping() -> Vec<u8> {
+        encode_command(&[b"PING"])
+    }
+
+    pub fn get(key: &[u8]) -> Vec<u8> {
+        encode_command(&[b"GET", key])
+    }
+
+    pub fn set(key: &[u8], val: &[u8]) -> Vec<u8> {
+        encode_command(&[b"SET", key, val])
+    }
+
+    pub fn set_px(key: &[u8], val: &[u8], ttl_ms: u64, nx: bool) -> Vec<u8> {
+        let ttl_str = ttl_ms.to_string();
+        if nx {
+            encode_command(&[b"SET", key, val, b"PX", ttl_str.as_bytes(), b"NX"])
+        } else {
+            encode_command(&[b"SET", key, val, b"PX", ttl_str.as_bytes()])
+        }
+    }
+
+    pub fn del(keys: &[&[u8]]) -> Vec<u8> {
+        let mut args = Vec::with_capacity(1 + keys.len());
+        args.push(b"DEL".as_slice());
+        args.extend_from_slice(keys);
+        encode_command(&args)
+    }
+
+    pub fn incr_by(key: &[u8], delta: i64) -> Vec<u8> {
+        let d_str = delta.to_string();
+        encode_command(&[b"INCRBY", key, d_str.as_bytes()])
+    }
+
+    pub fn hset(key: &[u8], field: &[u8], val: &[u8]) -> Vec<u8> {
+        encode_command(&[b"HSET", key, field, val])
+    }
+
+    pub fn hget(key: &[u8], field: &[u8]) -> Vec<u8> {
+        encode_command(&[b"HGET", key, field])
+    }
+
+    pub fn publish(channel: &str, payload: &[u8]) -> Vec<u8> {
+        encode_command(&[b"PUBLISH", channel.as_bytes(), payload])
+    }
+
+    pub fn subscribe(channels: &[&str]) -> Vec<u8> {
+        let mut args = Vec::with_capacity(1 + channels.len());
+        args.push(b"SUBSCRIBE".as_slice());
+        for ch in channels {
+            args.push(ch.as_bytes());
+        }
+        encode_command(&args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resp2_and_resp3_streaming_byte_by_byte_roundtrip() {
+        let frames = vec![
+            RespFrame::SimpleString(String::from("OK")),
+            RespFrame::SimpleError(String::from("ERR unknown command")),
+            RespFrame::Integer(-42),
+            RespFrame::BulkString(b"hello\r\nworld".to_vec()),
+            RespFrame::Null,
+            RespFrame::Boolean(true),
+            RespFrame::Double(3.5),
+            RespFrame::VerbatimString {
+                format: *b"txt",
+                data: b"readme".to_vec(),
+            },
+            RespFrame::Map(vec![
+                (
+                    RespFrame::SimpleString(String::from("server")),
+                    RespFrame::SimpleString(String::from("redis")),
+                ),
+                (
+                    RespFrame::SimpleString(String::from("proto")),
+                    RespFrame::Integer(3),
+                ),
+            ]),
+            RespFrame::Push(vec![
+                RespFrame::BulkString(b"message".to_vec()),
+                RespFrame::BulkString(b"ticks".to_vec()),
+                RespFrame::BulkString(b"102.5".to_vec()),
+            ]),
+        ];
+
+        let mut wire = Vec::new();
+        for f in &frames {
+            encode_frame(f, &mut wire);
+        }
+
+        // Also append RESP2 legacy `$-1\r\n` null bulk string
+        wire.extend_from_slice(b"$-1\r\n");
+
+        let mut dec = RespDecoder::new();
+        let mut decoded = Vec::new();
+        // Feed 3 bytes at a time to exercise arbitrary TCP segmentation
+        for chunk in wire.chunks(3) {
+            dec.feed(chunk).unwrap();
+            while let Some(f) = dec.next_frame().unwrap() {
+                decoded.push(f);
+            }
+        }
+        assert_eq!(decoded.len(), frames.len() + 1);
+        assert_eq!(&decoded[..frames.len()], frames.as_slice());
+        assert_eq!(decoded[frames.len()], RespFrame::Null);
+    }
+
+    #[test]
+    fn command_builders_produce_valid_resp_arrays() {
+        let raw = cmd::set_px(b"session:1", b"active", 5000, true);
+        let mut dec = RespDecoder::new();
+        dec.feed(&raw).unwrap();
+        let frame = dec.next_frame().unwrap().unwrap();
+        let RespFrame::Array(items) = frame else {
+            panic!("expected RESP array");
+        };
+        assert_eq!(items.len(), 6);
+        assert_eq!(items[0].as_str(), Some("SET"));
+        assert_eq!(items[3].as_str(), Some("PX"));
+        assert_eq!(items[4].as_str(), Some("5000"));
+        assert_eq!(items[5].as_str(), Some("NX"));
+    }
+}

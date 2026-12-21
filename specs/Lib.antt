@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Bounded RESP bulk payload length invariant: payload_len <= max_bulk_len.
+abbrev pub resp_bulk_within_limit : ℕ → ℕ → Bool
+resp_bulk_within_limit payload_len max_bulk_len = leb payload_len max_bulk_len
